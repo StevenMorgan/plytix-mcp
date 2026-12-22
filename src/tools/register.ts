@@ -10,6 +10,7 @@
  */
 
 import { toolAnnotations } from '../tool-annotations.js';
+import { toolAllowed } from '../fork-policy.js';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ZodRawShape, ZodObject } from 'zod';
 
@@ -34,6 +35,7 @@ export function registerTool<TArgs extends Record<string, unknown>>(
   definition: ToolDefinition,
   handler: (args: TArgs) => Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }>
 ): void {
+  if (!toolAllowed(name)) return;
   // Cast to any to prevent SDK from inferring the full Zod schema type tree
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   (server.registerTool as any)(name, { ...definition, annotations: toolAnnotations(name) }, handler);

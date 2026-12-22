@@ -280,6 +280,23 @@ deprecated), `iss` on authorization responses per RFC 9207, and the RFC 8707
 - Added vitest test infrastructure
 - Improved PlytixClient with rate limiting and retry logic
 
+## Fork Policy
+
+This fork (`StevenMorgan/plytix-mcp`) decides which stdio tools are registered in
+`src/fork-policy.ts`, called from `registerTool`. Everything except reads is
+subject to it: `PLYTIX_READ_ONLY`, `PLYTIX_ALLOW_DELETE` (products only),
+`PLYTIX_ALLOW_CATALOG_DELETE` (other `*_delete` tools) and `PLYTIX_ALLOW_BULK`.
+See "Fork differences" in the README. The Worker is not covered.
+
+When merging upstream:
+
+- Register new tools through `registerTool`, or they bypass the policy.
+- Add any new tool that writes attributes without `validateAttributeValue` to
+  `UNVALIDATED_BULK`.
+- Keep `products_update` free of `attributes`. `src/__tests__/fork-policy.test.ts`
+  covers this, the switches and the warning text.
+- Merge upstream with a merge commit, not a squash, so the next merge is small.
+
 ## Delete Safety Gate
 
 `src/safety.ts` is the shared gate for destructive tools. When adding a

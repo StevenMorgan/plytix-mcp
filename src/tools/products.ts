@@ -590,31 +590,33 @@ export function registerProductTools(server: McpServer, client: PlytixClient) {
 
   registerTool<{
     product_id: string;
+    sku?: string;
     label?: string;
     status?: string;
-    attributes?: Record<string, unknown>;
   }>(
     server,
     'products_update',
     {
       title: 'Update Product',
-      description: 'Update a product.',
+      description:
+        "Partial update of a product's SKU, label, and/or status. SKU must remain unique across the account; changing it rewrites the product's primary identifier and may break external integrations that key on the old value. For attribute changes, use products_set_attribute (which validates the value against the attribute's type and allowed options) — do NOT pass attributes to this tool.",
       inputSchema: {
         product_id: z.string().min(1).describe('The product ID to update'),
+        sku: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('New product SKU (must be unique across the account; changing this rewrites the product identifier)'),
         label: z.string().optional().describe('New product label/name'),
         status: z.string().optional().describe('New product status'),
-        attributes: z
-          .record(z.string(), z.unknown())
-          .optional()
-          .describe('Attributes to update (use attribute labels as keys, null to clear)'),
       },
     },
-    async ({ product_id, label, status, attributes }) => {
+    async ({ product_id, sku, label, status }) => {
       try {
         const data: Parameters<typeof client.updateProduct>[1] = {};
+        if (sku !== undefined) data.sku = sku;
         if (label !== undefined) data.label = label;
         if (status !== undefined) data.status = status;
-        if (attributes !== undefined) data.attributes = attributes;
 
         if (Object.keys(data).length === 0) {
           return {
@@ -916,7 +918,7 @@ export function registerProductTools(server: McpServer, client: PlytixClient) {
     'products_assign_family',
     {
       title: 'Assign Product Family',
-      description: 'Assign or unassign a family. WARNING: reassigning a family can permanently drop attribute values not present in the target family.',
+      description: "Assign or unassign a product family. WARNING: Changing a product's family causes inherited attribute values to be lost, and can permanently drop values not present in the target family. Use only when intentionally restructuring a product's family membership.",
       inputSchema: {
         product_id: z.string().min(1).describe('The product ID'),
         family_id: z
@@ -985,7 +987,7 @@ export function registerProductTools(server: McpServer, client: PlytixClient) {
     {
       title: 'Delete Product',
       description:
-        'Delete one product. Two-step: call with dry_run: true to get a preview (including variants) and a confirm_token, then call again with the token. Deleting a parent deletes its variants unless unlink_variants: true, which first unlinks them into standalone products. Plytix has no bulk delete; call once per product.',
+        'WARNING: permanently deletes one product; there is no undo. Prefer setting an archived status via products_update unless deletion is required. Two-step: call with dry_run: true to get a preview (including variants) and a confirm_token, then call again with the token. Deleting a parent deletes its variants unless unlink_variants: true, which first unlinks them into standalone products. Plytix has no bulk delete; call once per product.',
       inputSchema: {
         product_id: z.string().min(1).describe('The product ID'),
         dry_run: z.boolean().optional().describe('Preview and get a confirm_token without deleting'),

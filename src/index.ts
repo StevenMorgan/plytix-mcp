@@ -57,6 +57,11 @@ async function main() {
 
   const client = new PlytixClient();
 
+  // Fork switches (see fork-policy.ts). stdout carries the protocol, so log to stderr.
+  for (const name of ['PLYTIX_READ_ONLY', 'PLYTIX_ALLOW_DELETE', 'PLYTIX_ALLOW_CATALOG_DELETE', 'PLYTIX_ALLOW_BULK']) {
+    if (process.env[name] === '1') console.error(`[plytix-mcp] ${name}=1`);
+  }
+
   // Register all tools
   for (const tool of [...familyTools, ...catalogReads, ...adminTools, ...detailTools]) tool.register(server, client);
   registerProductTools(server, client);

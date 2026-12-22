@@ -1003,6 +1003,7 @@ const TOOLS: ToolDefinition[] = [
       type: 'object',
       properties: {
         product_id: { type: 'string', description: 'The product ID to update' },
+        sku: { type: 'string', description: 'New product SKU (must be unique across the account; changing this rewrites the product identifier)' },
         label: { type: 'string', description: 'New product label/name' },
         status: { type: 'string', description: 'New product status' },
         attributes: {
@@ -2198,6 +2199,7 @@ const toolHandlers: Record<string, ToolHandler> = {
     const attributes = args.attributes as Record<string, unknown> | undefined;
 
     const data: Parameters<typeof client.updateProduct>[1] = {};
+    if (args.sku !== undefined) data.sku = args.sku as string;
     if (label !== undefined) data.label = label;
     if (status !== undefined) data.status = status;
     if (attributes !== undefined) data.attributes = attributes;

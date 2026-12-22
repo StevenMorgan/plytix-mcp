@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fork (StevenMorgan/plytix-mcp)
+
+- Merged upstream 0.7.0 and moved the fork's tool switches into `src/fork-policy.ts`.
+- `products_delete` now uses upstream's dry run and `confirm_token` in place of `confirm: "DELETE"`. It still needs `PLYTIX_ALLOW_DELETE=1`.
+- Added `PLYTIX_ALLOW_CATALOG_DELETE` for the other `*_delete` tools and `PLYTIX_ALLOW_BULK` for bulk writers that skip attribute validation. Both are off by default.
+
+### Upstream
+
 - `products_batch_update_manifest` receipts now always carry the per-product success rows. `return_successes` only decides whether the rows are also echoed in the response, so a submit without the flag no longer leaves a caller's ledger unable to reconcile a landed chunk.
 
 ## [0.7.0] - 2026-11-16

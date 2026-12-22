@@ -290,6 +290,23 @@ Products return an `overwritten_attributes` array listing which attributes are e
 | `PLYTIX_MCP_EXPORT_DIR` | ❌ | — | Required only for `products_batch_export_to_file`; limits file exports to this directory |
 | `PLYTIX_MCP_MAX_DELETES` | ❌ | `3` | Deletes one server process (or Worker isolate, via a `[vars]` binding) will perform before refusing further ones. `0` disables deletes entirely. See [Delete safety gate](#delete-safety-gate) |
 
+### Fork differences
+
+`StevenMorgan/plytix-mcp` tracks [Supplyline/plytix-mcp](https://github.com/Supplyline/plytix-mcp)
+and adds the following. The switches live in `src/fork-policy.ts`, are off
+unless set to `1`, and apply to the stdio server only, not the Worker.
+
+| Variable | Effect when `1` |
+|----------|-----------------|
+| `PLYTIX_READ_ONLY` | Registers read tools only. Overrides the switches below. |
+| `PLYTIX_ALLOW_DELETE` | Registers `products_delete`. |
+| `PLYTIX_ALLOW_CATALOG_DELETE` | Registers every other `*_delete` tool (attributes, categories, families, assets and so on). |
+| `PLYTIX_ALLOW_BULK` | Registers `products_batch_update`, `products_batch_update_manifest` and `products_bulk_update`, which write attributes without checking type or allowed options. |
+
+- `products_update` can change `sku`, and does not accept `attributes`: use
+  `products_set_attribute`, which validates the value.
+- Tools that can lose data say so in their descriptions.
+
 ### Delete safety gate
 
 `src/safety.ts` provides a two-call gate for the destructive tools
