@@ -2,16 +2,16 @@
 
 A **lightweight, stateless Model Context Protocol (MCP) server** that provides AI assistants with live access to Plytix PIM (Product Information Management) data. This server enables AI tools like Claude Desktop, Claude mobile app, and other MCP clients to search, look up, and retrieve product information directly from the Plytix API.
 
-> **Note:** This is a stateless live API tool for read and write operations. For sync, caching, or ETL workflows, see [supplyline-sync](https://github.com/Supplyline/supplyline-sync).
+> **Note:** This is a stateless, live API tool for read and write operations. For sync, caching, or ETL workflows, pair it with a separate persistence layer of your choosing.
 
 ## Features
 
-- **47 MCP tools via stdio and 44 via the remote worker**
+- **51 MCP tools via stdio and 46 via the remote worker**
 - **Smart product lookup** with automatic identifier detection (SKU, MPN, GTIN, label)
 - **Family & inheritance tracking** with overwritten_attributes support
 - **Schema discovery** for attributes and search filters
 - **Automatic authentication** with token refresh
-- **Rate limit handling** with exponential backoff
+- **Rate limit handling** — proactive pacing to the account's advertised window plus jittered 429/5xx backoff
 - **Zero persistence** — stateless, no database required
 - **Remote server support** — Deploy to Cloudflare Workers for mobile/web access
 
@@ -19,7 +19,7 @@ A **lightweight, stateless Model Context Protocol (MCP) server** that provides A
 
 ### Prerequisites
 
-- **Node.js 18+** (Node 20+ recommended)
+- **Node.js 20+**
 - **Plytix PIM account** with API access
 
 ### Setup
@@ -98,7 +98,25 @@ npx mcp-remote https://plytix-mcp.your-subdomain.workers.dev/mcp \
   --header "X-Plytix-API-Password: YOUR_API_PASSWORD"
 ```
 
-The remote worker exposes 44 tools. It intentionally omits the three local-only identifier utilities: `identifier_detect`, `identifier_normalize`, and `match_score`.
+Release 0.7.0 exposes 83 tools in the Worker and 88 over stdio. It intentionally omits local-only utilities and filesystem tools: `identifier_detect`, `identifier_normalize`, `match_score`, `products_batch_update_manifest`, and `products_batch_export_to_file`.
+
+### Protocol versions
+
+The worker is **dual-era**: it serves both the stateless `2026-07-28` revision and the
+older handshake-based revisions on the same endpoint, choosing per request.
+
+| Client sends | Served as |
+|---|---|
+| `_meta` with `io.modelcontextprotocol/protocolVersion`, or an `MCP-Protocol-Version` header naming a non-legacy version | `2026-07-28` — mirrored-header validation, `server/discover`, `resultType`/`serverInfo` on results, spec HTTP status codes |
+| `initialize` handshake (`2025-11-25` … `2024-11-05`) | Legacy — responses unchanged from previous releases |
+
+A client newer than this server receives `-32022` with the supported list and can
+renegotiate down. The `2026-07-28` transport dropped the standalone `GET` stream and
+`DELETE` teardown, so both now answer `405`; `Mcp-Session-Id` is ignored rather than
+echoed.
+
+The stdio server still speaks the legacy handshake — it delegates the protocol to
+`@modelcontextprotocol/sdk`, which has not yet shipped `2026-07-28`.
 
 ### Local Development
 
@@ -108,12 +126,6 @@ npm run test:worker        # Test the worker endpoints
 ```
 
 For detailed setup instructions, see [docs/remote-setup.md](docs/remote-setup.md).
-
-### Read-only mode
-
-Set `PLYTIX_READ_ONLY=1` to skip registration of all destructive tools (`*_create`, `*_update`, `*_link`, `*_unlink`, `*_assign_family`, `*_resync`, `*_set_attribute`, `*_clear_attribute`). With the flag set, the server registers only read tools — useful for environments where write access to a production Plytix instance is not yet trusted.
-
-This flag is specific to this fork (`StevenMorgan/plytix-mcp`) and is not in the upstream Supplyline/plytix-mcp repository.
 
 ## Available Tools
 
@@ -126,9 +138,16 @@ This flag is specific to this fork (`StevenMorgan/plytix-mcp`) and is not in the
 | `products_get_full` | Get one product with related family, variants, categories, and assets |
 | `products_search` | Advanced search with filters, pagination, and sorting |
 | `products_find` | Simple multi-criteria search (SKU, MPN, MNO, GTIN, label, fuzzy) |
+| `products_batch_export` | Capped inline product snapshot by search, SKU, or product ID |
+| `products_batch_export_to_file` | Stdio-only JSONL/NDJSON product export under `PLYTIX_MCP_EXPORT_DIR` |
 | `products_create` | Create a new product |
 | `products_update` | Partial update to product fields/attributes |
+| `products_batch_update` | Apply a small guarded product-update batch |
+| `products_batch_update_manifest` | Stdio-only guarded product updates from a local JSON manifest |
+| `products_bulk_update` | Submit up to 1,000 updates as ONE async Plytix bulk job and wait for it to settle (no drift guards; `pending` + `job_id` if the wait budget runs out; stdio also accepts `manifest_path`) |
+| `products_bulk_status` | Poll a bulk job by `job_id`; pass `expected_total` so completion can be confirmed (Plytix reports "Finished" before the summary is populated) |
 | `products_assign_family` | Assign or unassign a product family |
+| `products_delete` | Delete one product (two-step dry run + confirm; `unlink_variants` keeps variants as standalone products) |
 | `products_set_attribute` | Atomic set of one attribute value |
 | `products_clear_attribute` | Atomic clear of one attribute value |
 
@@ -151,6 +170,9 @@ This flag is specific to this fork (`StevenMorgan/plytix-mcp`) and is not in the
 | `attributes_list` | List all attributes (system + custom) with types and options |
 | `attributes_get` | Get full metadata for one attribute label |
 | `attributes_get_options` | Get allowed values for a selectable attribute |
+| `attributes_create` | Create an attribute definition (any type; options, sorting, family links, completeness tracking) |
+| `attributes_update` | Rename, describe, and edit dropdown/multiselect options (`add_options`, `remove_options`, `renamed_options`, or a full `options` list) |
+| `attributes_delete` | Delete an attribute definition (two-step dry run + confirm; refused while a catalog or channel uses it) |
 | `attributes_filters` | Deprecated alias for product filter discovery |
 | `products_filters` | Get product search filter metadata |
 | `assets_filters` | Get asset search filter metadata |
@@ -175,6 +197,10 @@ This flag is specific to this fork (`StevenMorgan/plytix-mcp`) and is not in the
 | `categories_list` | List categories associated with a product |
 | `categories_link` | Link a category to a product |
 | `categories_unlink` | Unlink a category from a product |
+| `categories_create` | Create a root category or a subcategory |
+| `categories_update` | Rename, move (`parent_id`, `""` = root) or reorder children (`sort_children`) |
+| `categories_sort_root` | Reorder the root-level categories |
+| `categories_delete` | Delete a category (two-step dry run + confirm; `move_children_to` rescues the subtree) |
 
 ### Variant Tools
 
@@ -204,7 +230,7 @@ This flag is specific to this fork (`StevenMorgan/plytix-mcp`) and is not in the
 | `identifier_normalize` | Normalize identifier for matching |
 | `match_score` | Score identifier-product match confidence |
 
-The remote worker exposes every tool above except the three identifier utilities in the final section.
+The remote worker exposes every tool above except the three identifier utilities in the final section and the two stdio-only filesystem tools: `products_batch_update_manifest` and `products_batch_export_to_file`.
 
 ## Smart Lookup System
 
@@ -233,6 +259,16 @@ Input: "LMI-PD-123"
 
 ## Inheritance Tracking
 
+`products_get` returns the full product by default. For a smaller view of custom
+attributes, pass `attribute_labels: ["short_description", "list_price"]` (at most
+50 exact, unprefixed labels). `[]` selects no custom attribute values. This opt-in
+mode returns `{ product, projection }`; `projection.requested_labels` and
+`projection.missing_labels` distinguish unrequested fields from keys absent in
+the fetched attributes. Explicit null values remain null. Native top-level
+fields and the entire `overwritten_attributes` list remain unchanged. This is
+local display filtering after a full direct GET, not an upstream projection or a
+response-size cap. A projected view is not a complete write/readback baseline.
+
 Products return an `overwritten_attributes` array listing which attributes are explicitly set (not inherited from family). Use this with:
 
 - `product_family_id` — The family this product belongs to
@@ -251,6 +287,54 @@ Products return an `overwritten_attributes` array listing which attributes are e
 | `PLYTIX_AUTH_URL` | ❌ | `https://auth.plytix.com/auth/api/get-token` | Auth endpoint |
 | `PLYTIX_MPN_LABELS` | ❌ | `["attributes.mpn"]` | JSON array of MPN attribute labels |
 | `PLYTIX_MNO_LABELS` | ❌ | `["attributes.model_no"]` | JSON array of MNO attribute labels |
+| `PLYTIX_MCP_EXPORT_DIR` | ❌ | — | Required only for `products_batch_export_to_file`; limits file exports to this directory |
+| `PLYTIX_MCP_MAX_DELETES` | ❌ | `3` | Deletes one server process (or Worker isolate, via a `[vars]` binding) will perform before refusing further ones. `0` disables deletes entirely. See [Delete safety gate](#delete-safety-gate) |
+
+### Fork differences
+
+`StevenMorgan/plytix-mcp` tracks [Supplyline/plytix-mcp](https://github.com/Supplyline/plytix-mcp)
+and adds the following. The switches live in `src/fork-policy.ts`, are off
+unless set to `1`, and apply to the stdio server only, not the Worker.
+
+| Variable | Effect when `1` |
+|----------|-----------------|
+| `PLYTIX_READ_ONLY` | Registers read tools only. Overrides the switches below. |
+| `PLYTIX_ALLOW_DELETE` | Registers `products_delete`. |
+| `PLYTIX_ALLOW_CATALOG_DELETE` | Registers every other `*_delete` tool (attributes, categories, families, assets and so on). |
+| `PLYTIX_ALLOW_BULK` | Registers `products_batch_update`, `products_batch_update_manifest` and `products_bulk_update`, which write attributes without checking type or allowed options. |
+
+- `products_update` can change `sku`, and does not accept `attributes`: use
+  `products_set_attribute`, which validates the value.
+- Tools that can lose data say so in their descriptions.
+
+### Delete safety gate
+
+`src/safety.ts` provides a two-call gate for the destructive tools
+(`products_delete`, `attributes_delete`, `categories_delete`). A caller first
+invokes the tool with `dry_run: true` and gets back a preview of what would be
+removed plus a `confirm_token`; executing requires calling again with that
+token. Tokens are single-use, scoped to one tool and one target, and expire
+after 5 minutes. A per-process cap (`PLYTIX_MCP_MAX_DELETES`, default 3) bounds
+how much any one session can remove.
+
+The execute call must repeat the side-effect options the preview was issued for
+(`unlink_variants` on a product, `move_children_to` on a category), and it is
+refused if the target's variants or children changed since the dry run. Plytix
+deletes a parent's variants and a category's whole subtree; those two options
+unlink the variants (they become standalone products) or move the direct
+children out first, so only the named item is removed. Plytix has no bulk
+product delete, so `products_delete` is one product per call.
+
+**What this does and does not protect against.** The token goes back to the
+calling agent, not to a human — an autonomous agent can read it from the
+dry-run response and immediately call again. So the gate is a forced pause with
+a visible preview and a hard ceiling, not a human confirmation step. It stops a
+runaway loop from clearing a catalog; it does not stop an agent that has decided
+to delete something.
+
+Genuine human confirmation needs the MCP `elicitInput` capability, where the
+server asks the client to prompt the user. A future revision can elicit when the
+client advertises that capability and fall back to this token flow otherwise.
 
 ## Development
 
@@ -292,7 +376,7 @@ src/
     categories.ts       # Category search + product category link tools
     variants.ts         # Variant lifecycle tools
     relationships.ts    # Relationship discovery + product relationship write tools
-  supplyline/           # Supplyline-specific customizations
+  extensions/           # Optional deployment-specific customizations
 wrangler.toml           # Cloudflare Workers configuration
 docs/
   remote-setup.md       # Remote server setup guide
@@ -307,7 +391,7 @@ This MCP server is intentionally **stateless and lightweight**:
 - **No background jobs** — Request/response only
 - **Ephemeral in-memory cache** — Brief (60s) request deduplication, cleared on restart
 
-For ETL, sync, or persistent caching needs, use a separate tool like [supplyline-sync](https://github.com/Supplyline/supplyline-sync).
+For ETL, sync, or persistent caching needs, pair this server with a separate persistence layer.
 
 ## License
 
@@ -318,3 +402,27 @@ MIT License — see [LICENSE](LICENSE) file for details.
 - **Issues**: [GitHub Issues](https://github.com/Supplyline/plytix-mcp/issues)
 - **Plytix API**: [Plytix Documentation](https://docs.plytix.com/)
 - **MCP Protocol**: [Model Context Protocol](https://modelcontextprotocol.io/)
+
+## Catalog inspection and family levels
+
+On stdio and the Worker, use `families_get_attribute_level` with a family ID and attribute label. To preview an edit call `families_set_attribute_level` with the same identity, `level: "variant_level"`, `expected_level: "parent_level"` and `dry_run: true`. Execute with dry run off and check the returned outcome. Explicitly supplying a level to `families_link_attribute` resolves new links by ID. Review descendant product values separately before a migration.
+
+Use `relationships_get_link` for an exact source, destination and relationship type. For reverse lookup, pass `to_product_id` to `relationships_search_links`. Include `relationship_type_id` to narrow the search. Keep the filters and pass the returned `next` object as `cursor` until it is null, even after an empty page. With no type or source, each call visits at most one definition and one source product. Reverse lookups use the V1 index for nonnegative quantities. Concurrent catalog edits may change page ordering.
+
+Use `attribute_groups_search` and `attribute_groups_get` to inspect group membership. V1 documents whole-roster replacement and provides no proven conditional update for adding or removing one member. Those two writes remain open.
+
+Pass `response_mode: "projected"` and an explicit `attributes` array to `products_search` for per-field states and separate page, match and catalog counts. A native null is indeterminate in search. Use a by-ID read to establish its value.
+
+## Catalog administration in 0.7.0
+
+| Task | Community tool and input |
+|---|---|
+| Inspect a SKU | `products_get_by_sku` accepts an exact `sku` and optional `attribute_labels`. It checks the SKU again on canonical ID readback. |
+| Inspect definitions and family associations | Use `attributes_get_by_id`, `attributes_search` and `families_search_attributes`. Association pages return direct levels and a continuation cursor. |
+| Upload a DAM file | Pass a public HTTP(S) `url` or raw base64 `content` plus `filename` to `assets_create`. The encoded text limit is 4 MiB. The response identifies the created asset and its verification outcome. |
+| Attach a thumbnail when creating a product | Pass an existing asset's ID as `thumbnail_id` to `products_create`; the server reads the product back and checks the linked asset. |
+| Maintain categories | `asset_categories_search/get/create/update/delete` cover the DAM tree. `categories_get` reads a product category and `categories_get_membership` looks up its association with a product. |
+| Maintain catalog definitions | `attribute_groups_create/update` accept name and zero-based order. `relationship_types_create/update` accept display name. `families_update` renames a family. |
+| Remove catalog records | `families_delete`, `assets_delete`, `asset_categories_delete`, `attribute_groups_delete` and `relationship_types_delete` accept `id`. Request `dry_run: true`, review dependencies, then submit the returned `confirm_token`. Uncertain submissions count toward the current process cap. |
+
+If a write returns `unverified`, use its canonical ID to reconcile before submitting again. With a lost create response, search by the identifying input first. The coverage table records supported fields, open operations and upstream dependencies for each official tool. [Official beta coverage](docs/official-beta-parity.md)
