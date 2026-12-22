@@ -1,6 +1,7 @@
 # Plytix API Reference for Agents
 
-Compressed reference derived from the supplied March 11, 2026 scrape.
+Compressed reference derived from the supplied March 11, 2026 scrape; rate limits (§16a)
+verified live 2026-09-01.
 
 ## 1. Base URLs
 
@@ -180,7 +181,9 @@ Reason:
 - `POST /api/v2/products`
 - `GET /api/v2/products/:product_id`
 - `PATCH /api/v2/products/:product_id`
-- `DELETE /api/v2/products/:product_id`
+- `DELETE /api/v2/products/:product_id` — 204; the public docs list it under v1, but the v2
+  route exists (confirmed live 2026-10-28: 404 "product does not exist" on an impossible id,
+  not 405). No bulk delete exists; `POST /api/v1/bulk/products` only takes `action: "update"`.
 - `POST /api/v2/products/:product_id/family`
 
 Behavior:
@@ -269,6 +272,13 @@ Important rules:
 - move children first if you need to preserve them
 - `parent_id` and `sort_children` cannot be combined in one patch
 - sorting child categories requires the full ordered child list
+- `parent_id: ""` makes a category root; root ordering goes to `PATCH .../product/root`
+- `POST .../product/:category_id` creates a subcategory; `POST .../product` a root
+- delete returns 204, or 409 when the category (or a descendant) is an e-catalog root
+- there is no single-category GET: search with `{field: "id", operator: "eq"}` (also `in`)
+  returns the row; `{field: "parent_id", operator: "eq"}` lists direct children and
+  `!exists` the roots. Requestable fields: `name`, `path`, `n_children`, `parents_ids`,
+  `order`, `slug`, `modified` (verified live 2026-10-28)
 
 ### Product-linked category endpoints
 
@@ -284,10 +294,16 @@ Link body:
 
 ## 11. Variants
 
-### v2 variant endpoints
+### Variant endpoints
 
 - `POST /api/v2/products/:product_id/variant/:variant_id`
 - `DELETE /api/v2/products/:parent_product_id/variant/:variant_id`
+- `GET /api/v1/products/:parent_product_id/variants` — the only working variants *list*; the v2
+  path answers GET with 405 (confirmed live 2026-10-28). The list tool returns one
+  response and preserves any pagination metadata; it does not promise complete catalog
+  coverage. Nested parents have been observed repeating the same rows when `page` changes,
+  so an automatic short-page loop is unsafe. Rows carry `_parent_id`, `product_type`,
+  `product_level`. Verify completeness against an independent scoped search when needed.
 - `POST /api/v2/products/:parent_product_id/variants`
 - `POST /api/v2/products/:parent_product_id/variants/resync`
 
@@ -403,12 +419,40 @@ Returned filter metadata includes:
 Product attributes are still documented under v1.
 
 - `GET /api/v1/attributes/product/:product_attribute_id`
-- `PATCH /api/v1/attributes/product/:product_attribute_id`
+- `POST /api/v1/attributes/product` — create; `name` + `type_class` required, `description`,
+  `options`/`manual_sorting`/`sort_ascending` (select types), `product_families`
+  (`[{id, attribute_level: no_level|parent_level|variant_level}]`), `attributes` (completeness).
+  Plytix derives `label` from `name`. 201 with the attribute row.
+- `PATCH /api/v1/attributes/product/:product_attribute_id` — `name`, `description`; on select
+  types `options` **replaces** the list, and `renamed_options` (`{old: new}`) keeps product
+  values attached through a rename (the new name must also be in `options`; a rename onto an
+  existing option is refused, rename it away first in a separate request).
+- `DELETE /api/v1/attributes/product/:product_attribute_id` — **202 with an empty body**, not
+  204; 409 with a `usages` report (`ecatalogs`, `channels`, `pdfcatalogs`) while anything
+  still uses it. Route confirmed live 2026-10-28 (404 "id does not exist" on an impossible id).
+- `POST /api/v1/attributes/product/search`
+
+**Search returns full attribute rows — don't loop GETs** (verified live 2026-09-01). Passing
+`attributes: ["label","name","type_class","options","groups","description"]` to the search
+endpoint returns every one of those fields populated, **including `options` for
+dropdown/multiselect**. A 215-attribute account is 3 requests at `page_size` 100 instead of
+1 search + 215 GETs. Two caveats:
+
+- `created` is never returned by search (`modified` is). The per-id GET has both, plus
+  `created_at`, the user-audit blobs, `manual_sorting`, `restricted`, `sort_ascending`.
+- **`filter_type` disagrees between the two surfaces.** For the same attribute, search
+  reports the attribute's own type (`DropdownAttribute`) while the GET reports the underlying
+  filter primitive (`TextAttribute`). Don't compare the two, and don't cache one as the other.
 
 Common type classes:
 
-- `TextAttribute`
-- `MultilineAttribute`
+- `TextAttribute` — "Plain Text" in the UI; covers the former Short text *and* Paragraph
+- `MultilineAttribute` — **retired**. Plytix merged Paragraph into Plain Text (`TextAttribute`).
+  Since 2026-09-21 an attribute created with `type_class: "MultilineAttribute"` is accepted but
+  comes back as `TextAttribute`; from the per-account data migration on 2026-09-28 no attribute
+  carries this value, so a search filter on it returns nothing. Filter on `TextAttribute`
+  instead. This server never branched on the distinction (only `DropdownAttribute` /
+  `MultiSelectAttribute` drive validation), so nothing in it needed to change.
 - `HtmlAttribute`
 - `IntAttribute`
 - `DecimalAttribute`
@@ -420,6 +464,10 @@ Common type classes:
 - `MediaAttribute`
 - `MediaGalleryAttribute`
 - `CompletenessAttribute`
+
+**Cache lag across the 2026-09-28 migration:** the stdio client caches attribute rows for
+5 minutes and the worker caches per request, so a session straddling the migration can see
+the old `MultilineAttribute` value for at most one cache window. Nothing to do; it self-heals.
 
 Patchable fields:
 
@@ -449,6 +497,38 @@ Notes:
 - Category delete is recursive.
 - Linking/unlinking variants can destroy inherited data shape.
 - v2 relationship mutations silently ignore many bad ids instead of erroring.
+
+## 16a. Rate limits (verified live 2026-09-01)
+
+- Two account-level windows, both enforced: **50 requests / 10 s** and an hourly cap that is
+  **per plan** — 5,000 on Standard, 15,000 on Pro, custom on Enterprise
+  ([plytix.com/pricing](https://www.plytix.com/pricing)). Read the actual figures from the JWT;
+  don't hard-code them. They are advertised only in the auth JWT:
+  `user_claims.account.rate_limit: [{limit, window_size}, …]` (`window_size` in seconds).
+- Plytix sends **no `x-ratelimit-*` response headers** on v1 or v2. A 429 carries the limit in
+  its JSON body: `{"message":"API rate limit exceeded","limit":50,"window_size":10}`, sometimes
+  with `ttl` (ms until the next slot).
+- A 429 means the request was **not processed** — always safe to retry. 5xx is safe to retry
+  only for reads (`GET`, `POST …/search`); a 5xx on a PATCH may have applied.
+- This server paces itself at **80 % of every advertised window** (default 40 / 10 s before
+  the JWT is seen; `PLYTIX_RATE_LIMIT="40/10"` or `rateLimit` config overrides), retries
+  429/5xx up to 3× (1–2 s, 2–3 s, 4–5 s, jittered), and fails fast when the server asks for a
+  wait longer than 15 s. Retries are logged as JSON lines (`plytix.retry`,
+  `plytix.retry_aborted`) on stderr (stdio) / `console.warn` (Worker).
+
+## 16b. Bulk product update (first-party draft doc, confirmed live 2026-09-15)
+
+- `POST /api/v1/bulk/products` `{action:"update", products:[{id|sku, data:{label?, status?, attributes:{…}}}]}`
+  — up to **1,000 products per job**; returns a job record (`state: "QUEUED"`).
+- `GET /api/v1/bulk/products/<job_id>` — `status` (`"In progress"` → `"Finished"`, Title-case),
+  `summary {ok, error, cancelled}` (string counters), `products [{id, sku}]`, per-sku
+  `errors[{sku, errors:[{<label>: msg}]}]`.
+- **`Finished` is reported before `summary`/`products` are filled in.** Treat the job as done
+  only when the three counters sum to the rows you submitted, or read the products back.
+- Small jobs complete in ~1 s; the submit returns `state: "CREATED"` immediately.
+- Path is singular `bulk`, resource after. Job status is **not** under `/api/v1/jobs` (that
+  family is separately permission-gated). Not on apidocs.plytix.com; source is a 2021 Plytix
+  draft PDF in `plytix-mcp/docs/features/batch-update/`. See REST-EVIDENCE.md there.
 
 ## 17. Minimal working sequence
 

@@ -25,11 +25,7 @@ const filterOperatorSchema = z.enum([
   'text_search',
 ]);
 
-export function registerAssetTools(
-  server: McpServer,
-  client: PlytixClient,
-  options?: { readOnly?: boolean }
-) {
+export function registerAssetTools(server: McpServer, client: PlytixClient) {
   // GET single asset by ID
   registerTool<{ asset_id: string }>(
     server,
@@ -40,7 +36,6 @@ export function registerAssetTools(
       inputSchema: {
         asset_id: z.string().min(1).describe('The asset ID'),
       },
-      annotations: { readOnlyHint: true },
     },
     async ({ asset_id }) => {
       try {
@@ -105,7 +100,6 @@ export function registerAssetTools(
           .describe('Pagination options'),
         sort: z.unknown().optional().describe('Optional sort payload'),
       },
-      annotations: { readOnlyHint: true },
     },
     async ({ filters, pagination, sort }) => {
       try {
@@ -145,13 +139,12 @@ export function registerAssetTools(
   );
 
   // UPDATE asset metadata (filename and categories only)
-  if (!options?.readOnly) {
   registerTool<{ asset_id: string; filename?: string; categories?: string[] }>(
     server,
     'assets_update',
     {
       title: 'Update Asset',
-      description: "Update the filename and/or categories of one asset. NOTE: The categories array fully replaces the asset's existing categories — pass the complete desired list, not a delta.",
+      description: 'Update asset filename or categories.',
       inputSchema: {
         asset_id: z.string().min(1).describe('The asset ID'),
         filename: z.string().optional().describe('New filename for the asset'),
@@ -208,7 +201,6 @@ export function registerAssetTools(
       }
     }
   );
-  }
 
   // LIST product assets
   registerTool<{ product_id: string }>(
@@ -220,7 +212,6 @@ export function registerAssetTools(
       inputSchema: {
         product_id: z.string().min(1).describe('The product ID to fetch assets for'),
       },
-      annotations: { readOnlyHint: true },
     },
     async ({ product_id }) => {
       try {
@@ -243,7 +234,6 @@ export function registerAssetTools(
   );
 
   // LINK asset to product
-  if (!options?.readOnly) {
   registerTool<{ product_id: string; asset_id: string; attribute_label?: string }>(
     server,
     'assets_link',
@@ -294,10 +284,8 @@ export function registerAssetTools(
       }
     }
   );
-  }
 
   // UNLINK asset from product
-  if (!options?.readOnly) {
   registerTool<{ product_id: string; asset_id: string }>(
     server,
     'assets_unlink',
@@ -343,5 +331,4 @@ export function registerAssetTools(
       }
     }
   );
-  }
 }

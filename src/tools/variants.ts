@@ -9,22 +9,17 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { PlytixClient } from '../client.js';
 import { registerTool } from './register.js';
 
-export function registerVariantTools(
-  server: McpServer,
-  client: PlytixClient,
-  options?: { readOnly?: boolean }
-) {
+export function registerVariantTools(server: McpServer, client: PlytixClient) {
   // LIST product variants
   registerTool<{ product_id: string }>(
     server,
     'variants_list',
     {
       title: 'List Variants',
-      description: 'List variants for a product.',
+      description: 'List one variants response for a product; no automatic pagination or completeness guarantee. Preserves returned pagination metadata. Count, when present, is the number of returned rows.',
       inputSchema: {
         product_id: z.string().min(1).describe('The product ID to fetch variants for'),
       },
-      annotations: { readOnlyHint: true },
     },
     async ({ product_id }) => {
       try {
@@ -47,13 +42,12 @@ export function registerVariantTools(
   );
 
   // RESYNC variant attributes to parent
-  if (!options?.readOnly) {
   registerTool<{ parent_product_id: string; attribute_labels: string[]; variant_ids: string[] }>(
     server,
     'variants_resync',
     {
       title: 'Resync Variants',
-      description: 'Reset specified attribute values on specified variants to inherit from the parent product. WARNING: Discards explicitly-set attribute values on the listed variants. Cannot be undone.',
+      description: 'Resync variant inheritance from the parent.',
       inputSchema: {
         parent_product_id: z.string().min(1).describe('The parent product ID containing the variants'),
         attribute_labels: z
@@ -99,10 +93,8 @@ export function registerVariantTools(
       }
     }
   );
-  }
 
   // CREATE variant under parent
-  if (!options?.readOnly) {
   registerTool<{
     parent_product_id: string;
     sku: string;
@@ -119,7 +111,7 @@ export function registerVariantTools(
         sku: z.string().min(1).describe('SKU for the new variant'),
         label: z.string().optional().describe('Optional label for the new variant'),
         attributes: z
-          .record(z.unknown())
+          .record(z.string(), z.unknown())
           .optional()
           .describe('Optional attributes to set or override on the variant'),
       },
@@ -165,10 +157,8 @@ export function registerVariantTools(
       }
     }
   );
-  }
 
   // LINK existing product as variant
-  if (!options?.readOnly) {
   registerTool<{ parent_product_id: string; variant_product_id: string }>(
     server,
     'variants_link',
@@ -217,10 +207,8 @@ export function registerVariantTools(
       }
     }
   );
-  }
 
   // UNLINK variant from parent (product is not deleted)
-  if (!options?.readOnly) {
   registerTool<{ parent_product_id: string; variant_product_id: string }>(
     server,
     'variants_unlink',
@@ -266,5 +254,4 @@ export function registerVariantTools(
       }
     }
   );
-  }
 }

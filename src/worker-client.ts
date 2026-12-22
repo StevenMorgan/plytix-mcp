@@ -10,12 +10,14 @@
  */
 
 import type {
+  MutationGuard,
   PlytixAuthToken,
   PlytixAuthResponse,
   PlytixClientConfig,
   PlytixResult,
   PlytixSearchBody,
   PlytixProduct,
+  ProductCreateData,
   PlytixAsset,
   PlytixCategory,
   PlytixFamily,
@@ -23,9 +25,49 @@ import type {
   PlytixAttributeDetail,
   PlytixFilterDefinition,
   PlytixRelationshipDefinition,
-  RateLimitInfo,
+  RateLimitConfig,
+  RateLimitWindow,
+  BatchUpdateMetadata,
+  BatchUpdateResult,
+  BulkJobRecord,
+  BulkJobSummary,
+  BulkProductRow,
+  BulkUpdateResult,
+  ProductBatchExportInput,
+  ProductBatchExportResult,
 } from './types.js';
-import { PlytixError } from './types.js';
+import { ATTRIBUTE_CACHE_FIELDS, OPTION_TYPE_CLASSES, PlytixError } from './types.js';
+import {
+  DEFAULT_RATE_LIMIT,
+  TokenBucket,
+  decodeJwtRateLimits,
+  fetchWithRetry,
+  isValidRateLimitConfig,
+  rateLimitConfigsFromWindows,
+  type RetryLogger,
+} from './rate-limit.js';
+import {
+  WORKER_INLINE_MAX_ITEMS,
+  type BatchValidationOptions,
+} from './batch/helpers.js';
+import {
+  executeBatchUpdate,
+  type ExecuteBatchUpdateOptions,
+  type ResolvedProductRef,
+} from './batch/runner.js';
+import {
+  WORKER_EXPORT_INLINE_MAX_BYTES,
+  WORKER_EXPORT_INLINE_MAX_ROWS,
+  executeBatchExport,
+  type ExecuteBatchExportOptions,
+} from './batch/export.js';
+import {
+  BULK_MAX_ITEMS,
+  executeBulkUpdate,
+  pollBulkJob,
+  type ExecuteBulkUpdateOptions,
+  type PollBulkJobOptions,
+} from './batch/bulk.js';
 
 const DEFAULT_CONFIG = {
   baseUrl: 'https://pim.plytix.com',
@@ -34,8 +76,41 @@ const DEFAULT_CONFIG = {
 };
 
 // Module-level JWT cache — survives across requests within the same CF Worker isolate.
-// Keyed by API key so multiple credentials don't collide.
+// Keyed by a non-reversible digest of BOTH credentials so a cached token is only ever
+// reused for the exact api_key + api_password pair that minted it.
 const tokenCache = new Map<string, PlytixAuthToken>();
+
+// One pacer per credential pair per isolate. The Worker builds a client per HTTP request,
+// so a per-instance bucket would let N concurrent requests for the same account each burst
+// the full window and ignore each other's 429 penalties. Tokens are already shared this way.
+interface BucketEntry {
+  bucket: TokenBucket;
+  /** Requests currently pacing against this bucket; never evicted while > 0. */
+  inFlight: number;
+}
+const bucketCache = new Map<string, BucketEntry>();
+const MAX_CACHED_BUCKETS = 64;
+
+// De-dupes concurrent token fetches for the same credentials so a cold isolate (or a
+// post-expiry burst) fires a single auth request instead of one per in-flight call.
+const tokenInFlight = new Map<string, Promise<string>>();
+
+/**
+ * Derives a non-reversible cache key from both credentials. Using a SHA-256 digest
+ * avoids holding the plaintext api_password in a Map key while still scoping a cached
+ * token to the exact credential pair.
+ *
+ * The pair is JSON-encoded (not joined with a delimiter) so the digest is unambiguous:
+ * a naive `${apiKey}:${apiPassword}` would collide for pairs like ("a:b","c") and
+ * ("a","b:c"), letting one credential pair reuse a token minted for another.
+ */
+async function deriveCacheKey(apiKey: string, apiPassword: string): Promise<string> {
+  const data = new TextEncoder().encode(JSON.stringify([apiKey, apiPassword]));
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
 
 export interface WorkerClientConfig {
   apiKey: string;
@@ -43,13 +118,23 @@ export interface WorkerClientConfig {
   baseUrl?: string;
   authUrl?: string;
   timeoutMs?: number;
+  /** Explicit pacing override; when set, the JWT-advertised limits are not applied. */
+  rateLimit?: RateLimitConfig;
 }
+
+// Surfaces in `wrangler tail`; there is no structured logger on the Worker yet.
+const logStructured: RetryLogger = (event, context) =>
+  console.warn(JSON.stringify({ event, ...context }));
 
 export class WorkerPlytixClient {
   private token?: PlytixAuthToken;
-  private config: Required<PlytixClientConfig>;
+  private config: Required<Omit<PlytixClientConfig, 'rateLimit'>>;
+  /** Set only when the caller passed an explicit `rateLimit`; otherwise pacing is shared per account. */
+  private readonly bucketOverride?: BucketEntry;
+  private rateLimits?: RateLimitWindow[];
   private attributeCache?: Map<string, PlytixAttributeDetail>;
   private attributeCachePromise?: Promise<Map<string, PlytixAttributeDetail>>;
+  private cacheKeyPromise?: Promise<string>;
 
   constructor(config: WorkerClientConfig) {
     if (!config.apiKey || !config.apiPassword) {
@@ -63,105 +148,185 @@ export class WorkerPlytixClient {
       authUrl: config.authUrl ?? DEFAULT_CONFIG.authUrl,
       timeoutMs: config.timeoutMs ?? DEFAULT_CONFIG.timeoutMs,
     };
+
+    if (config.rateLimit) {
+      if (isValidRateLimitConfig(config.rateLimit)) {
+        this.bucketOverride = { bucket: new TokenBucket(config.rateLimit), inFlight: 0 };
+      } else {
+        logStructured('plytix.rate_limit_config_ignored', { rateLimit: config.rateLimit });
+      }
+    }
+  }
+
+  /**
+   * Explicit override if configured, else the isolate-wide bucket for these credentials.
+   * With `pin`, the in-flight count is incremented in the same synchronous span as the
+   * lookup — an `await` between the two would leave a microtask in which another pair's
+   * eviction pass could drop a still-idle entry and split this account across two limiters.
+   */
+  private async getBucketEntry(pin = false): Promise<BucketEntry> {
+    if (this.bucketOverride) {
+      if (pin) this.bucketOverride.inFlight++;
+      return this.bucketOverride;
+    }
+    const cacheKey = await this.getCacheKey();
+    // Everything below runs without yielding.
+    const existing = bucketCache.get(cacheKey);
+    if (existing) {
+      // LRU touch: re-insert so eviction below prefers the least recently used pair.
+      bucketCache.delete(cacheKey);
+      bucketCache.set(cacheKey, existing);
+      if (pin) existing.inFlight++;
+      return existing;
+    }
+    // Bound the map: a long-lived isolate serving many distinct credential pairs must not
+    // grow without limit. Evict the least recently used *idle* entry — a bucket with live
+    // callers is never dropped, or the same account would end up with two limiters.
+    if (bucketCache.size >= MAX_CACHED_BUCKETS) {
+      for (const [key, entry] of bucketCache) {
+        if (entry.inFlight === 0) {
+          bucketCache.delete(key);
+          break;
+        }
+      }
+    }
+    const created: BucketEntry = {
+      bucket: new TokenBucket(DEFAULT_RATE_LIMIT),
+      inFlight: pin ? 1 : 0,
+    };
+    bucketCache.set(cacheKey, created);
+    return created;
+  }
+
+  /** Run `fn` with the bucket pinned against eviction for its duration. */
+  private async withBucket<T>(fn: (bucket: TokenBucket) => Promise<T>): Promise<T> {
+    const entry = await this.getBucketEntry(true);
+    try {
+      return await fn(entry.bucket);
+    } finally {
+      entry.inFlight--;
+    }
+  }
+
+  /** Account windows advertised in the auth JWT (known after the first request). */
+  getRateLimits(): RateLimitWindow[] | undefined {
+    return this.rateLimits;
+  }
+
+  private async applyAdvertisedRateLimits(jwt: string): Promise<void> {
+    const windows = decodeJwtRateLimits(jwt);
+    if (!windows) return;
+    this.rateLimits = windows;
+    if (this.bucketOverride) return;
+    (await this.getBucketEntry()).bucket.reconfigure(rateLimitConfigsFromWindows(windows));
   }
 
   // ─────────────────────────────────────────────────────────────
   // Authentication
   // ─────────────────────────────────────────────────────────────
 
+  private getCacheKey(): Promise<string> {
+    if (!this.cacheKeyPromise) {
+      this.cacheKeyPromise = deriveCacheKey(this.config.apiKey, this.config.apiPassword);
+    }
+    return this.cacheKeyPromise;
+  }
+
   private async getToken(): Promise<string> {
     const now = Date.now();
-    const cacheKey = this.config.apiKey;
 
-    // Check module-level cache first (survives across requests in same isolate)
-    const cached = tokenCache.get(cacheKey);
-    if (cached && now < cached.exp - 60_000) {
-      this.token = cached;
-      return cached.value;
-    }
-
-    // Fall back to instance-level cache
+    // Instance-level cache fast-path (no async key derivation needed)
     if (this.token && now < this.token.exp - 60_000) {
       return this.token.value;
     }
 
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.config.timeoutMs);
+    const cacheKey = await this.getCacheKey();
 
+    // Module-level cache (survives across requests in same isolate)
+    const cached = tokenCache.get(cacheKey);
+    if (cached && now < cached.exp - 60_000) {
+      this.token = cached;
+      await this.applyAdvertisedRateLimits(cached.value);
+      return cached.value;
+    }
+
+    // De-dupe concurrent fetches for the same credentials: if an auth request for this
+    // exact credential pair is already in flight, await it instead of starting another —
+    // and adopt its result the same way the minting instance does.
+    const inFlight = tokenInFlight.get(cacheKey);
+    if (inFlight) {
+      const value = await inFlight;
+      this.token = tokenCache.get(cacheKey);
+      await this.applyAdvertisedRateLimits(value);
+      return value;
+    }
+
+    const fetchPromise = this.fetchToken(cacheKey);
+    tokenInFlight.set(cacheKey, fetchPromise);
     try {
-      const response = await fetch(this.config.authUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          api_key: this.config.apiKey,
-          api_password: this.config.apiPassword,
-        }),
-        signal: controller.signal,
-      });
+      return await fetchPromise;
+    } finally {
+      tokenInFlight.delete(cacheKey);
+    }
+  }
 
-      clearTimeout(timeout);
-
-      if (!response.ok) {
-        const body = await response.text();
-        throw new PlytixError(
-          `Authentication failed: ${response.status} - ${body}`,
-          response.status,
-          body
-        );
-      }
-
-      const result = (await response.json()) as PlytixResult<PlytixAuthResponse>;
-      const tokenData = result.data?.[0];
-
-      if (!tokenData?.access_token) {
-        throw new PlytixError('Invalid auth response: missing access_token', undefined, result);
-      }
-
-      // Default to 15 minutes if expires_in not provided
-      const expiresIn = (tokenData.expires_in ?? 900) * 1000;
-      this.token = {
-        value: tokenData.access_token,
-        exp: now + expiresIn,
-      };
-
-      // Persist to module-level cache for other instances with the same credentials
-      tokenCache.set(cacheKey, this.token);
-
-      return this.token.value;
+  private async fetchToken(cacheKey: string): Promise<string> {
+    let response: Response;
+    try {
+      // Auth lives on a different host with its own limiter: retried on 429/5xx (the mint is
+      // idempotent) but not counted against our bucket.
+      response = await this.withBucket((bucket) =>
+        fetchWithRetry({
+          url: this.config.authUrl,
+          init: {
+            method: 'POST',
+            body: JSON.stringify({
+              api_key: this.config.apiKey,
+              api_password: this.config.apiPassword,
+            }),
+          },
+          method: 'POST',
+          path: '/auth/api/get-token',
+          bucket,
+          timeoutMs: this.config.timeoutMs,
+          log: logStructured,
+          countsAgainstBucket: false,
+          retryServerErrors: true,
+        })
+      );
     } catch (error) {
-      clearTimeout(timeout);
       if (error instanceof PlytixError) throw error;
       throw new PlytixError(`Auth request failed: ${error}`, undefined, error);
     }
-  }
 
-  // ─────────────────────────────────────────────────────────────
-  // Rate Limiting
-  // ─────────────────────────────────────────────────────────────
-
-  private parseRateLimitHeaders(headers: Headers): RateLimitInfo | undefined {
-    const limit = headers.get('x-ratelimit-limit');
-    const remaining = headers.get('x-ratelimit-remaining');
-    const reset = headers.get('x-ratelimit-reset');
-
-    if (limit && remaining && reset) {
-      return {
-        limit: parseInt(limit, 10),
-        remaining: parseInt(remaining, 10),
-        reset: parseInt(reset, 10),
-      };
+    if (!response.ok) {
+      const body = await response.text();
+      throw new PlytixError(
+        `Authentication failed: ${response.status} - ${body}`,
+        response.status,
+        body
+      );
     }
-    return undefined;
-  }
 
-  private async backoffOnRateLimit(rateLimitInfo?: RateLimitInfo): Promise<void> {
-    if (!rateLimitInfo || rateLimitInfo.remaining > 0) return;
+    const result = (await response.json()) as PlytixResult<PlytixAuthResponse>;
+    const tokenData = result.data?.[0];
 
-    const now = Date.now();
-    const resetTime = rateLimitInfo.reset * 1000; // Convert to milliseconds
-    const delay = Math.max(1000, resetTime - now + 100); // Add small buffer
+    if (!tokenData?.access_token) {
+      throw new PlytixError('Invalid auth response: missing access_token', undefined, result);
+    }
 
-    await new Promise((resolve) => setTimeout(resolve, delay));
+    // Default to 15 minutes if expires_in not provided
+    const expiresIn = (tokenData.expires_in ?? 900) * 1000;
+    this.token = {
+      value: tokenData.access_token,
+      exp: Date.now() + expiresIn,
+    };
+
+    // Persist to module-level cache, keyed by the credential-pair digest.
+    tokenCache.set(cacheKey, this.token);
+    await this.applyAdvertisedRateLimits(tokenData.access_token);
+
+    return this.token.value;
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -171,65 +336,53 @@ export class WorkerPlytixClient {
   private async request<T = unknown>(
     endpoint: string,
     options: RequestInit = {},
-    retries = 1
+    beforeMutation?: MutationGuard
   ): Promise<PlytixResult<T>> {
-    const token = await this.getToken();
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.config.timeoutMs);
-
     // Ensure no trailing slash (causes redirect that drops Authorization header)
     const url = `${this.config.baseUrl}${endpoint}`.replace(/\/+$/, '');
+    const method = (options.method ?? 'GET').toUpperCase();
 
+    let response: Response;
     try {
-      const response = await fetch(url, {
-        ...options,
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'Content-Type': 'application/json',
-          ...options.headers,
-        },
-        signal: controller.signal,
-      });
-
-      clearTimeout(timeout);
-
-      const rateLimitInfo = this.parseRateLimitHeaders(response.headers);
-
-      // Rate limited - backoff and retry
-      if (response.status === 429 && retries > 0) {
-        await this.backoffOnRateLimit(rateLimitInfo);
-        return this.request(endpoint, options, retries - 1);
-      }
-
-      // Token expired - clear both caches and retry
-      if (response.status === 401 && retries > 0) {
-        tokenCache.delete(this.config.apiKey);
-        this.token = undefined;
-        return this.request(endpoint, options, retries - 1);
-      }
-
-      // Handle 204 No Content
-      if (response.status === 204) {
-        return { data: [] } as PlytixResult<T>;
-      }
-
-      if (!response.ok) {
-        const body = await response.text();
-        throw new PlytixError(
-          `Request failed: ${response.status} - ${body}`,
-          response.status,
-          body,
-          rateLimitInfo
-        );
-      }
-
-      return (await response.json()) as PlytixResult<T>;
+      response = await this.withBucket((bucket) =>
+        fetchWithRetry({
+          url,
+          init: options,
+          method,
+          path: endpoint,
+          bucket,
+          timeoutMs: this.config.timeoutMs,
+          log: logStructured,
+          beforeMutation,
+          getToken: () => this.getToken(),
+          onUnauthorized: async () => {
+            // Token expired - clear both caches so the next attempt re-mints
+            tokenCache.delete(await this.getCacheKey());
+            this.token = undefined;
+          },
+        })
+      );
     } catch (error) {
-      clearTimeout(timeout);
       if (error instanceof PlytixError) throw error;
       throw new PlytixError(`Request failed: ${error}`, undefined, error);
     }
+
+    // Handle 204 No Content
+    if (response.status === 204) {
+      return { data: [] } as PlytixResult<T>;
+    }
+
+    if (!response.ok) {
+      const body = await response.text();
+      throw new PlytixError(`Request failed: ${response.status} - ${body}`, response.status, body);
+    }
+
+    // 202 Accepted (attribute delete) and some 200s carry no body.
+    const text = await response.text();
+    if (text.trim() === '') {
+      return { data: [] } as PlytixResult<T>;
+    }
+    return JSON.parse(text) as PlytixResult<T>;
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -248,6 +401,125 @@ export class WorkerPlytixClient {
     });
   }
 
+  async resolveProductIdsBySku(skus: string[]): Promise<Map<string, ResolvedProductRef[]>> {
+    const resolved = new Map<string, ResolvedProductRef[]>();
+    const uniqueSkus = Array.from(new Set(skus.filter(Boolean)));
+    const pageSize = 100;
+
+    for (let i = 0; i < uniqueSkus.length; i += pageSize) {
+      const batch = uniqueSkus.slice(i, i + pageSize);
+      let page = 1;
+      let totalPages = 1;
+
+      do {
+        const result = await this.searchProducts({
+          filters: [[{ field: 'sku', operator: 'in', value: batch }]],
+          attributes: ['sku'],
+          pagination: { page, page_size: pageSize },
+        });
+
+        for (const product of result.data ?? []) {
+          if (!product.sku) continue;
+          resolved.set(product.sku, [
+            ...(resolved.get(product.sku) ?? []),
+            { id: product.id, sku: product.sku },
+          ]);
+        }
+
+        totalPages = Math.max(result.pagination?.pages ?? 1, 1);
+        page += 1;
+      } while (page <= totalPages);
+    }
+
+    return resolved;
+  }
+
+  async batchUpdateProducts(
+    items: unknown,
+    options: Partial<ExecuteBatchUpdateOptions> & {
+      metadata?: BatchUpdateMetadata;
+      maxItems?: BatchValidationOptions['maxItems'];
+    } = {}
+  ): Promise<BatchUpdateResult> {
+    return executeBatchUpdate(this, items, {
+      maxItems: options.maxItems ?? WORKER_INLINE_MAX_ITEMS,
+      maxBytes: options.maxBytes,
+      dryRun: options.dryRun,
+      metadata: options.metadata,
+      concurrency: options.concurrency,
+      requestDelayMs: options.requestDelayMs,
+      returnSuccesses: options.returnSuccesses,
+      beforeMutation: options.beforeMutation,
+      dryRunLiveGapMs: options.dryRunLiveGapMs,
+      now: options.now,
+      sleep: options.sleep,
+    });
+  }
+
+  async batchExportProducts(
+    input: ProductBatchExportInput,
+    options: Partial<ExecuteBatchExportOptions> = {}
+  ): Promise<ProductBatchExportResult> {
+    return executeBatchExport(this, input, {
+      mode: 'inline',
+      maxRows: options.maxRows ?? WORKER_EXPORT_INLINE_MAX_ROWS,
+      maxResponseBytes: options.maxResponseBytes ?? WORKER_EXPORT_INLINE_MAX_BYTES,
+      concurrency: options.concurrency,
+      requestDelayMs: options.requestDelayMs,
+      metadata: options.metadata,
+    });
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  // Bulk product updates (POST /api/v1/bulk/products — async job)
+  // ─────────────────────────────────────────────────────────────
+
+  /** Submit one bulk job. Mutation: paced and 429-retried, never replayed on 5xx. */
+  async submitBulkProductUpdate(rows: BulkProductRow[]): Promise<BulkJobRecord> {
+    const result = await this.request<BulkJobRecord>('/api/v1/bulk/products', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'update', products: rows }),
+    });
+    const job = result.data?.[0];
+    if (!job?.id) {
+      throw new PlytixError('Bulk submit returned no job id', undefined, result);
+    }
+    return job;
+  }
+
+  async getBulkProductJob(jobId: string): Promise<BulkJobSummary> {
+    const result = await this.request<BulkJobSummary>(
+      `/api/v1/bulk/products/${encodeURIComponent(jobId)}`
+    );
+    const job = result.data?.[0];
+    if (!job) {
+      throw new PlytixError(`Bulk job ${jobId} returned no data`, undefined, result);
+    }
+    return job;
+  }
+
+  async bulkUpdateProducts(
+    items: unknown,
+    options: Partial<ExecuteBulkUpdateOptions> = {}
+  ): Promise<BulkUpdateResult> {
+    return executeBulkUpdate(this, items, {
+      maxItems: options.maxItems ?? BULK_MAX_ITEMS,
+      maxBytes: options.maxBytes,
+      dryRun: options.dryRun,
+      wait: options.wait,
+      waitTimeoutMs: options.waitTimeoutMs,
+      returnSuccesses: options.returnSuccesses,
+      metadata: options.metadata,
+    });
+  }
+
+  async getBulkUpdateStatus(
+    jobId: string,
+    options: PollBulkJobOptions = {}
+  ): Promise<BulkUpdateResult> {
+    return pollBulkJob(this, jobId, options);
+  }
+
   async getProduct(id: string): Promise<PlytixResult<PlytixProduct>> {
     return this.request<PlytixProduct>(`/api/v2/products/${encodeURIComponent(id)}`);
   }
@@ -262,39 +534,32 @@ export class WorkerPlytixClient {
     );
   }
 
+  /**
+   * Read one variants response through v1; the v2 GET answers with 405.
+   * Variant create/link/resync stay on v2. Do not infer catalog completeness:
+   * nested parents have been observed repeating the same rows for page requests.
+   * Return the response and any pagination metadata without auto-pagination.
+   */
   async getProductVariants(productId: string): Promise<PlytixResult<PlytixProduct>> {
-    return this.request<PlytixProduct>(`/api/v2/products/${encodeURIComponent(productId)}/variants`);
+    return this.request<PlytixProduct>(`/api/v1/products/${encodeURIComponent(productId)}/variants`);
   }
 
   async updateProduct(
     productId: string,
     data: {
-      sku?: string;
       label?: string;
       status?: string;
       attributes?: Record<string, unknown>;
-    }
+    },
+    beforeMutation?: MutationGuard
   ): Promise<PlytixResult<PlytixProduct>> {
     return this.request<PlytixProduct>(`/api/v2/products/${encodeURIComponent(productId)}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
-    });
+    }, beforeMutation);
   }
 
-  async deleteProduct(productId: string): Promise<PlytixResult<void>> {
-    return this.request<void>(`/api/v2/products/${encodeURIComponent(productId)}`, {
-      method: 'DELETE',
-    });
-  }
-
-  async createProduct(data: {
-    sku: string;
-    label?: string;
-    status?: string;
-    attributes?: Record<string, unknown>;
-    categories?: Array<{ id: string }>;
-    assets?: Array<{ id: string }>;
-  }): Promise<PlytixResult<PlytixProduct>> {
+  async createProduct(data: ProductCreateData): Promise<PlytixResult<PlytixProduct>> {
     return this.request<PlytixProduct>('/api/v2/products', {
       method: 'POST',
       body: JSON.stringify(data),
@@ -522,29 +787,58 @@ export class WorkerPlytixClient {
   /**
    * Paginate all attribute IDs from the v1 search endpoint.
    */
-  async searchAttributeIds(pageSize = 100): Promise<string[]> {
+  /**
+   * Page through every product attribute, fully populated.
+   *
+   * Requesting the cache's field set up front means the whole catalogue arrives in
+   * ceil(N/100) requests. The previous walk fetched ids here and then one GET per id —
+   * 216 requests on a 215-attribute account, which reliably tripped the 50 req/10 s
+   * window and left the cache missing whatever 429'd.
+   */
+  async searchAttributeDetails(pageSize = 100): Promise<PlytixAttributeDetail[]> {
     const MAX_PAGES = 50; // Safety cap — 5,000 attributes max
-    const attrIds: string[] = [];
+    const rows: PlytixAttributeDetail[] = [];
     let page = 1;
+    let expected: number | undefined;
 
     while (page <= MAX_PAGES) {
-      const result = await this.request<{ id: string }>(
+      const result = await this.request<PlytixAttributeDetail>(
         '/api/v1/attributes/product/search',
         {
           method: 'POST',
           body: JSON.stringify({
+            attributes: ATTRIBUTE_CACHE_FIELDS,
             pagination: { page, page_size: pageSize },
           }),
         }
       );
 
       if (!result.data || result.data.length === 0) break;
-      attrIds.push(...result.data.map((a) => a.id));
+      rows.push(...result.data);
+      // `count` is how many attributes the search matched. Stopping on it also avoids the
+      // redundant empty request when the final page happens to be exactly full.
+      expected = result.pagination?.count ?? expected;
+      if (expected !== undefined && rows.length >= expected) break;
       if (result.data.length < pageSize) break;
       page++;
     }
 
-    return attrIds;
+    // Silently caching a partial catalogue would make real attributes look nonexistent for
+    // the life of the cache, so refuse it. Unchanged when the API reports no count.
+    if (expected !== undefined && rows.length < expected) {
+      throw new PlytixError(
+        `Attribute search truncated at ${rows.length}/${expected} attributes ` +
+          `(MAX_PAGES=${MAX_PAGES} at page_size ${pageSize})`
+      );
+    }
+
+    return rows;
+  }
+
+  /** Ids only. Prefer `searchAttributeDetails` — same request count, full rows. */
+  async searchAttributeIds(pageSize = 100): Promise<string[]> {
+    const rows = await this.searchAttributeDetails(pageSize);
+    return rows.map((row) => row.id);
   }
 
   /**
@@ -575,44 +869,73 @@ export class WorkerPlytixClient {
   }
 
   private async doBuildAttributeCache(): Promise<Map<string, PlytixAttributeDetail>> {
-    const attrIds = await this.searchAttributeIds();
+    const rows = await this.searchAttributeDetails();
 
-    if (attrIds.length === 0) {
+    if (rows.length === 0) {
       throw new PlytixError(
         'Attribute cache build failed: no attributes found. Check API credentials and account configuration.'
       );
     }
 
-    // Fetch in batches to avoid overwhelming Plytix rate limits
-    const BATCH_SIZE = 10;
-    const allResults: PromiseSettledResult<PlytixAttributeDetail | null>[] = [];
-    for (let i = 0; i < attrIds.length; i += BATCH_SIZE) {
-      const batch = attrIds.slice(i, i + BATCH_SIZE);
-      const batchResults = await Promise.allSettled(
-        batch.map((id) => this.getAttributeById(id))
-      );
-      allResults.push(...batchResults);
-    }
-
     const byLabel = new Map<string, PlytixAttributeDetail>();
-    let failures = 0;
-    for (const result of allResults) {
-      if (result.status === 'fulfilled' && result.value?.label) {
-        byLabel.set(result.value.label, result.value);
-      } else {
-        failures++;
-      }
+    let unusable = 0;
+    for (const row of rows) {
+      if (row?.label) byLabel.set(row.label, row);
+      else unusable++;
     }
 
-    // If >20% of fetches failed or returned empty, don't cache — surface the error
-    if (failures > attrIds.length * 0.2) {
+    // A label is what the cache is keyed by. If more than 20% of rows arrive without one
+    // the response shape is wrong; surface that instead of caching a cripple.
+    if (unusable > rows.length * 0.2) {
       throw new PlytixError(
-        `Attribute cache build failed: ${failures}/${attrIds.length} attribute fetches failed or returned empty`
+        `Attribute cache build failed: ${unusable}/${rows.length} attributes returned without a label`
       );
     }
+
+    await this.backfillMissingOptions(byLabel);
 
     this.attributeCache = byLabel;
     return byLabel;
+  }
+
+  /**
+   * Search omits empty or absent fields, so an option-typed attribute could in principle
+   * arrive without its `options`. That would be invisible but harmful: `validateAttributeValue`
+   * reads "no options" as "no constraint", so an invalid value would sail through to Plytix on
+   * `products_set_attribute`. Fetch those few by id instead.
+   *
+   * On a live 215-attribute account this fetches nothing — all 42 option-typed rows carry
+   * their options — so it costs a comparison per build in the normal case.
+   */
+  private async backfillMissingOptions(
+    byLabel: Map<string, PlytixAttributeDetail>
+  ): Promise<void> {
+    const incomplete = [...byLabel.values()].filter(
+      (attr) => OPTION_TYPE_CLASSES.has(attr.type_class) && attr.options === undefined
+    );
+    if (incomplete.length === 0) return;
+
+    const BATCH_SIZE = 10;
+    for (let i = 0; i < incomplete.length; i += BATCH_SIZE) {
+      const batch = incomplete.slice(i, i + BATCH_SIZE);
+      const details = await Promise.allSettled(
+        batch.map((attr) => this.getAttributeById(attr.id))
+      );
+      details.forEach((result, index) => {
+        const attr = batch[index];
+        if (result.status === 'fulfilled' && result.value) {
+          byLabel.set(attr.label, { ...attr, options: result.value.options ?? [] });
+        } else {
+          // Leave the row as it came; the next build retries. Logged because a value written
+          // against this attribute in the meantime is not validated against its option list.
+          logStructured('plytix.attribute_options_backfill_failed', {
+            label: attr.label,
+            id: attr.id,
+            type_class: attr.type_class,
+          });
+        }
+      });
+    }
   }
 
   /**
@@ -631,6 +954,53 @@ export class WorkerPlytixClient {
     const attr = await this.getAttributeByLabel(label);
     if (!attr) return null;
     return attr.options ?? [];
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  // Attribute definitions — write operations (v1 API)
+  // ─────────────────────────────────────────────────────────────
+
+  /**
+   * Create a product attribute (`POST /api/v1/attributes/product`). The body is
+   * built by `attributeCreateBody` in src/schema-writes.ts. Drops the attribute
+   * cache so the new label resolves on the next lookup.
+   */
+  async createAttribute(body: Record<string, unknown>): Promise<PlytixResult<PlytixAttributeDetail>> {
+    const result = await this.request<PlytixAttributeDetail>('/api/v1/attributes/product', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    this.attributeCache = undefined;
+    return result;
+  }
+
+  /**
+   * Patch an attribute by id (`name`, `description`, and for dropdown/multiselect
+   * `options` + `renamed_options`; `attributes` on a completeness attribute).
+   */
+  async updateAttribute(
+    attributeId: string,
+    body: Record<string, unknown>
+  ): Promise<PlytixResult<PlytixAttributeDetail>> {
+    const result = await this.request<PlytixAttributeDetail>(
+      `/api/v1/attributes/product/${encodeURIComponent(attributeId)}`,
+      { method: 'PATCH', body: JSON.stringify(body) }
+    );
+    this.attributeCache = undefined;
+    return result;
+  }
+
+  /**
+   * Delete an attribute by id. Resolves `true` when Plytix removed it (202) and
+   * `false` when it was already gone (404). A 409 (used by an e-catalog, channel
+   * or PDF catalog) is thrown with Plytix's usage report in the message.
+   */
+  async deleteAttribute(attributeId: string): Promise<boolean> {
+    const removed = await this.deleteOrNotFound(
+      `/api/v1/attributes/product/${encodeURIComponent(attributeId)}`
+    );
+    this.attributeCache = undefined;
+    return removed;
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -676,6 +1046,116 @@ export class WorkerPlytixClient {
       method: 'POST',
       body: JSON.stringify(body ?? {}),
     });
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  // Category tree — write operations (v1 API)
+  // ─────────────────────────────────────────────────────────────
+
+  /** Fields requested on every category search made by the tree tools. */
+  private static readonly CATEGORY_FIELDS = [
+    'name',
+    'path',
+    'n_children',
+    'parents_ids',
+    'order',
+    'slug',
+    'modified',
+  ];
+
+  /** One category by id via search (Plytix has no single-category GET), or null. */
+  async getCategoryById(categoryId: string): Promise<PlytixCategory | null> {
+    const result = await this.searchCategories({
+      attributes: WorkerPlytixClient.CATEGORY_FIELDS,
+      filters: [[{ field: 'id', operator: 'eq', value: categoryId }]],
+      pagination: { page: 1, page_size: 1 },
+    });
+    return result.data?.[0] ?? null;
+  }
+
+  /** Every direct child of a category, in Plytix's order. Pass "" for the root level. */
+  async getCategoryChildren(parentId: string): Promise<PlytixCategory[]> {
+    const children: PlytixCategory[] = [];
+    const pageSize = 100;
+    for (let page = 1; ; page++) {
+      const result = await this.searchCategories({
+        attributes: WorkerPlytixClient.CATEGORY_FIELDS,
+        filters: [
+          [
+            parentId === ''
+              ? { field: 'parent_id', operator: '!exists' }
+              : { field: 'parent_id', operator: 'eq', value: parentId },
+          ],
+        ],
+        pagination: { page, page_size: pageSize, order: 'order' },
+      });
+      const rows = result.data ?? [];
+      children.push(...rows);
+      if (rows.length < pageSize) break;
+    }
+    return children;
+  }
+
+  /** Create a root category, or a subcategory when `parent_id` is given. */
+  async createCategory(data: { name: string; parent_id?: string }): Promise<PlytixResult<PlytixCategory>> {
+    const path = data.parent_id
+      ? `/api/v1/categories/product/${encodeURIComponent(data.parent_id)}`
+      : '/api/v1/categories/product';
+    return this.request<PlytixCategory>(path, {
+      method: 'POST',
+      body: JSON.stringify({ name: data.name }),
+    });
+  }
+
+  /** Rename, move (`parent_id`, "" = root) or reorder children (`sort_children`). */
+  async updateCategory(
+    categoryId: string,
+    body: Record<string, unknown>
+  ): Promise<PlytixResult<PlytixCategory>> {
+    return this.request<PlytixCategory>(
+      `/api/v1/categories/product/${encodeURIComponent(categoryId)}`,
+      { method: 'PATCH', body: JSON.stringify(body) }
+    );
+  }
+
+  /** Reorder the root-level categories; `categoryIds` must list every root exactly once. */
+  async sortRootCategories(categoryIds: string[]): Promise<PlytixResult<PlytixCategory>> {
+    return this.request<PlytixCategory>('/api/v1/categories/product/root', {
+      method: 'PATCH',
+      body: JSON.stringify({ sort_children: categoryIds }),
+    });
+  }
+
+  /**
+   * Delete a category and its whole subtree. `true` when removed (204), `false`
+   * when already gone (404); a 409 (an e-catalog root) is thrown.
+   */
+  async deleteCategory(categoryId: string): Promise<boolean> {
+    return this.deleteOrNotFound(`/api/v1/categories/product/${encodeURIComponent(categoryId)}`);
+  }
+
+  // ─────────────────────────────────────────────────────────────
+  // Product deletion (v2 API)
+  // ─────────────────────────────────────────────────────────────
+
+  /**
+   * Delete a product. Plytix deletes a parent's variants with it; unlink them
+   * first (`unlinkVariant`) to keep them. `true` when removed (204), `false`
+   * when already gone (404).
+   */
+  async deleteProduct(productId: string): Promise<boolean> {
+    return this.deleteOrNotFound(`/api/v2/products/${encodeURIComponent(productId)}`);
+  }
+
+  /** DELETE that reports a 404 as "nothing to delete" instead of throwing. */
+  private async deleteOrNotFound(path: string): Promise<boolean> {
+    try {
+      await this.request<void>(path, { method: 'DELETE' });
+      return true;
+    } catch (error) {
+      if (error instanceof PlytixError && error.status === 404) return false;
+      throw error;
+    }
   }
 
   async getRelationship(
